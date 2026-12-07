@@ -13,6 +13,24 @@ fail() {
   exit 1
 }
 
+download_file() {
+  download_url=$1
+  download_output=$2
+  download_label=$3
+  printf 'Downloading %s (10s connect timeout, limited retries)...\n' "$download_label"
+  if curl --disable --fail --show-error --location --progress-bar \
+    --proto '=https' --proto-redir '=https' \
+    --connect-timeout 10 --max-time 180 --speed-time 30 --speed-limit 512 \
+    --retry 2 --retry-delay 2 --retry-max-time 190 \
+    "$download_url" --output "$download_output"; then
+    return 0
+  else
+    download_status=$?
+  fi
+  rm -f -- "$download_output"
+  fail "$download_label download failed (curl status $download_status). Check HTTPS connectivity to the download URL."
+}
+
 record_resource() {
   printf '%s\n' "$1" >> "$XRAY_RESOURCES"
 }
@@ -628,9 +646,19 @@ case "$(uname -m)" in
   *) fail "Unsupported architecture: $(uname -m)." ;;
 esac
 
-release="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-$machine.zip"
-curl -fsSL "$release" -o "$tmp_dir/xray.zip"
-curl -fsSL "$release.dgst" -o "$tmp_dir/xray.zip.dgst"
+download_file https://api.github.com/repos/XTLS/Xray-core/releases/latest \
+  "$tmp_dir/xray-release.json" 'Xray release metadata'
+xray_version=$(jq -er '.tag_name | select(type == "string" and length > 0)' \
+  "$tmp_dir/xray-release.json") \
+  || fail 'Could not determine a valid Xray release version.'
+case "$xray_version" in
+  ''|[!A-Za-z0-9]*|*[!A-Za-z0-9._-]*)
+    fail 'Could not determine a valid Xray release version.' ;;
+esac
+# Pin both files to the same release even if latest changes during installation.
+release="https://github.com/XTLS/Xray-core/releases/download/$xray_version/Xray-linux-$machine.zip"
+download_file "$release" "$tmp_dir/xray.zip" 'Xray archive'
+download_file "$release.dgst" "$tmp_dir/xray.zip.dgst" 'Xray SHA256 digest'
 expected=$(awk -F '= ' '/^SHA2-256=/ {print $2; exit}' "$tmp_dir/xray.zip.dgst")
 actual=$(sha256sum "$tmp_dir/xray.zip" | awk '{print $1}')
 [ -n "$expected" ] && [ "$actual" = "$expected" ] || fail 'Xray archive SHA256 mismatch.'
@@ -760,8 +788,8 @@ if [ "$node_type" = 4 ]; then
       *) fail "Cloudflare Tunnel does not support this architecture: $(uname -m)." ;;
     esac
     asset_name="cloudflared-linux-$cloudflare_arch"
-    curl -fsSL https://api.github.com/repos/cloudflare/cloudflared/releases/latest \
-      -o "$tmp_dir/cloudflared-release.json"
+    download_file https://api.github.com/repos/cloudflare/cloudflared/releases/latest \
+      "$tmp_dir/cloudflared-release.json" 'Cloudflare Tunnel release metadata'
     cloudflared_url=$(jq -er --arg name "$asset_name" \
       '.assets[] | select(.name == $name) | .browser_download_url' \
       "$tmp_dir/cloudflared-release.json") \
@@ -770,7 +798,7 @@ if [ "$node_type" = 4 ]; then
       '.assets[] | select(.name == $name) | .digest | sub("^sha256:"; "")' \
       "$tmp_dir/cloudflared-release.json") \
       || fail 'The Cloudflare Tunnel release did not provide a SHA-256 digest.'
-    curl -fsSL "$cloudflared_url" -o "$tmp_dir/cloudflared"
+    download_file "$cloudflared_url" "$tmp_dir/cloudflared" 'Cloudflare Tunnel binary'
     cloudflared_actual=$(sha256sum "$tmp_dir/cloudflared" | awk '{print $1}')
     [ "$cloudflared_actual" = "$cloudflared_digest" ] \
       || fail 'Cloudflare Tunnel binary SHA256 mismatch.'
